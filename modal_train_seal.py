@@ -84,12 +84,13 @@ def _base_env() -> Dict[str, str]:
     env["MKL_NUM_THREADS"] = "4"
     env["TORCH_HOME"] = TORCH_CACHE_DIR
     env["SIMGCD_DINO_REPO"] = f"{TORCH_CACHE_DIR}/hub/facebookresearch_dinov2_main"
+    herb_root = f"{DATA_DIR}/herbarium" if os.path.isdir(f"{DATA_DIR}/herbarium") else f"{DATA_DIR}/herbarium_19"
     env["SEAL_CUB_ROOT"] = f"{DATA_DIR}/cub"
     env["SEAL_SCARS_ROOT"] = f"{DATA_DIR}/cars"
     env["SEAL_CIFAR100_ROOT"] = f"{DATA_DIR}/cifar100"
     env["SEAL_AIRCRAFT_ROOT"] = f"{DATA_DIR}/aircraft/fgvc-aircraft-2013b"
     env["SEAL_IMAGENET_ROOT"] = f"{DATA_DIR}/imagenet"
-    env["SEAL_HERBARIUM_ROOT"] = f"{DATA_DIR}/herbarium_19"
+    env["SEAL_HERBARIUM_ROOT"] = herb_root
     env["SEAL_RP2K_ROOT"] = f"{DATA_DIR}/RP2k"
     # Mirror to SIMGCD_* for full compatibility
     env["SIMGCD_CUB_ROOT"] = env["SEAL_CUB_ROOT"]
@@ -276,7 +277,7 @@ def prep_cache() -> None:
 def launch(
     run_name: str,
     dataset: str = "cub",
-    imb_ratio: Optional[int] = 10,
+    imb_ratio: Optional[int] = None,
     seed: int = 0,
     epochs: int = 100,
     batch_size: int = 128,
