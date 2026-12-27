@@ -5,12 +5,8 @@ from copy import deepcopy
 from torchvision.datasets.folder import default_loader
 from torch.utils.data import Dataset
 
-import sys
 from data.data_utils import subsample_instances
-
 from config import aircraft_root
-from aircraft_category import trees as aircraft_category_list
-from aircraft_category import get_order_family_target_np as get_aircraft_order_family_target
 
 def make_dataset(dir, image_ids, targets):
     assert(len(image_ids) == len(targets))
@@ -65,7 +61,7 @@ class FGVCAircraft(Dataset):
     splits = ('train', 'val', 'trainval', 'test')
 
     def __init__(self, root, class_type='variant', split='train', transform=None,
-                 target_transform=None, loader=default_loader, download=False, label_level = 'species'):
+                 target_transform=None, loader=default_loader, download=False):
         if split not in self.splits:
             raise ValueError('Split "{}" not found. Valid splits are: {}'.format(
                 split, ', '.join(self.splits),
@@ -90,16 +86,7 @@ class FGVCAircraft(Dataset):
         self.target_transform = target_transform
         self.loader = loader
 
-        if label_level == 'species':
-            self.samples = samples
-        elif label_level == 'family':
-            species_list = [i[1] for i in samples]
-            _, family_list = get_aircraft_order_family_target(np.array(species_list))
-            self.samples = [(samples[n][0], family_list[n]) for n in range(len(samples))]
-        elif label_level == 'order':
-            species_list = [i[1] for i in samples]
-            order_list, _ = get_aircraft_order_family_target(np.array(species_list))
-            self.samples = [(samples[n][0], order_list[n]) for n in range(len(samples))]
+        self.samples = samples
         self.classes = classes
         self.class_to_idx = class_to_idx
         self.train = True if split == 'train' else False
@@ -183,7 +170,7 @@ def subsample_dataset(dataset, idxs):
     mask = np.zeros(len(dataset)).astype('bool')
     mask[idxs] = True
 
-    dataset.samples = [(p, t) for i, (p, t) in enumerate(dataset.samples) if i in idxs]
+    dataset.samples = [dataset.samples[i] for i in range(len(dataset.samples)) if mask[i]]
     dataset.uq_idxs = dataset.uq_idxs[mask]
 
     return dataset
@@ -225,10 +212,70 @@ def get_train_val_indices(train_dataset, val_split=0.2):
     return train_idxs, val_idxs
 
 
+def _resolve_aircraft_split_dir(imb_ratio):
+    imb_ratio = int(imb_ratio)
+    ssb_dir = os.path.join('data_uq_idxs_bacon', f'aircraft_ssb_k50_imb{imb_ratio}')
+    if os.path.isdir(ssb_dir):
+        return ssb_dir
+    legacy_dir = os.path.join('data_uq_idxs_bacon', f'aircraft_k80_imb{imb_ratio}')
+    if os.path.isdir(legacy_dir):
+        return legacy_dir
+    raise FileNotFoundError(f'Precomputed Aircraft imbalance split not found: {ssb_dir} (or {legacy_dir})')
+
+
+def _load_aircraft_imb_arrays(split_dir, dataset_size):
+    import torch
+    def _load(name):
+        path = os.path.join(split_dir, name)
+        arr = np.asarray(torch.load(path, map_location='cpu', weights_only=False), dtype=np.int64).reshape(-1)
+        if len(arr) != len(np.unique(arr)):
+            raise ValueError(f'Duplicate indices in {path}')
+        if len(arr) and (arr.min() < 0 or arr.max() >= dataset_size):
+            raise ValueError(f'Out-of-range indices in {path} (expected [0, {dataset_size - 1}])')
+        return arr
+    groups = {n: _load(f) for n, f in
+              [('l_k', 'l_k_uq_idxs.pt'), ('unl_k', 'unl_k_uq_idxs.pt'), ('unl_unk', 'unl_unk_uq_idxs.pt')]}
+    pooled = np.concatenate([groups['l_k'], groups['unl_k'], groups['unl_unk']])
+    if len(pooled) != len(np.unique(pooled)):
+        raise ValueError(f'aircraft uq split groups overlap ({split_dir})')
+    return groups
+
+
+def get_aircraft_imb_class_splits(imb_ratio, n_classes=100):
+    split_dir = _resolve_aircraft_split_dir(imb_ratio)
+    print(f'[SPLIT] Aircraft LT split_dir={split_dir}', flush=True)
+    whole = FGVCAircraft(root=aircraft_root, transform=None, split='trainval')
+    groups = _load_aircraft_imb_arrays(split_dir, len(whole))
+    targets = np.asarray([int(t) for _, t in whole.samples], dtype=np.int64)
+    known = sorted(set(targets[groups['l_k']].tolist()) | set(targets[groups['unl_k']].tolist()))
+    novel = sorted(set(targets[groups['unl_unk']].tolist()))
+    if (set(known) & set(novel)) or len(set(known) | set(novel)) != n_classes:
+        raise ValueError(f'aircraft imb{imb_ratio}: bad known/novel ({len(known)}/{len(novel)} classes)')
+    return known, novel
+
+
 def get_aircraft_datasets(train_transform, test_transform, train_classes=range(50), prop_train_labels=0.8,
-                    split_train_val=False, seed=0):
+                    split_train_val=False, seed=0, imb_ratio=None):
 
     np.random.seed(seed)
+
+    if imb_ratio is not None:
+        split_dir = _resolve_aircraft_split_dir(imb_ratio)
+        whole_training_set = FGVCAircraft(root=aircraft_root, transform=train_transform, split='trainval')
+        groups = _load_aircraft_imb_arrays(split_dir, len(whole_training_set))
+        l_k, unl_k, unl_unk = groups['l_k'], groups['unl_k'], groups['unl_unk']
+        train_dataset_labelled = subsample_dataset(deepcopy(whole_training_set), l_k)
+        train_dataset_unlabelled = subsample_dataset(
+            deepcopy(whole_training_set),
+            np.concatenate([unl_k, unl_unk]).astype(np.int64),
+        )
+        test_dataset = FGVCAircraft(root=aircraft_root, transform=test_transform, split='test')
+        return {
+            'train_labelled': train_dataset_labelled,
+            'train_unlabelled': train_dataset_unlabelled,
+            'val': None,
+            'test': test_dataset,
+        }
 
     # Init entire training set
     whole_training_set = FGVCAircraft(root=aircraft_root, transform=train_transform, split='trainval')
@@ -264,88 +311,9 @@ def get_aircraft_datasets(train_transform, test_transform, train_classes=range(5
 
     return all_datasets
 
-
-def get_aircraft_datasets_family(train_transform, test_transform, train_classes=range(35), prop_train_labels=0.5,
-                    split_train_val=False, seed=0):
-
-    np.random.seed(seed)
-
-    # Init entire training set
-    whole_training_set = FGVCAircraft(root=aircraft_root, transform=train_transform, split='trainval', label_level='family')
-
-    # Get labelled training set which has subsampled classes, then subsample some indices from that
-    train_dataset_labelled = subsample_classes(deepcopy(whole_training_set), include_classes=train_classes)
-    subsample_indices = subsample_instances(train_dataset_labelled, prop_indices_to_subsample=prop_train_labels)
-    train_dataset_labelled = subsample_dataset(train_dataset_labelled, subsample_indices)
-
-    # Split into training and validation sets
-    train_idxs, val_idxs = get_train_val_indices(train_dataset_labelled)
-    train_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), train_idxs)
-    val_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), val_idxs)
-    val_dataset_labelled_split.transform = test_transform
-
-    # Get unlabelled data
-    unlabelled_indices = set(whole_training_set.uq_idxs) - set(train_dataset_labelled.uq_idxs)
-    train_dataset_unlabelled = subsample_dataset(deepcopy(whole_training_set), np.array(list(unlabelled_indices)))
-
-    # Get test set for all classes
-    test_dataset = FGVCAircraft(root=aircraft_root, transform=test_transform, split='test')
-
-    # Either split train into train and val or use test set as val
-    train_dataset_labelled = train_dataset_labelled_split if split_train_val else train_dataset_labelled
-    val_dataset_labelled = val_dataset_labelled_split if split_train_val else None
-
-    all_datasets = {
-        'train_labelled': train_dataset_labelled,
-        'train_unlabelled': train_dataset_unlabelled,
-        'val': val_dataset_labelled,
-        'test': test_dataset,
-    }
-
-    return all_datasets
-
-
-def get_aircraft_datasets_order(train_transform, test_transform, train_classes=range(35), prop_train_labels=0.5,
-                    split_train_val=False, seed=0):
-
-    np.random.seed(seed)
-
-    # Init entire training set
-    whole_training_set = FGVCAircraft(root=aircraft_root, transform=train_transform, split='trainval', label_level='order')
-
-    # Get labelled training set which has subsampled classes, then subsample some indices from that
-    train_dataset_labelled = subsample_classes(deepcopy(whole_training_set), include_classes=train_classes)
-    subsample_indices = subsample_instances(train_dataset_labelled, prop_indices_to_subsample=prop_train_labels)
-    train_dataset_labelled = subsample_dataset(train_dataset_labelled, subsample_indices)
-
-    # Split into training and validation sets
-    train_idxs, val_idxs = get_train_val_indices(train_dataset_labelled)
-    train_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), train_idxs)
-    val_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), val_idxs)
-    val_dataset_labelled_split.transform = test_transform
-
-    # Get unlabelled data
-    unlabelled_indices = set(whole_training_set.uq_idxs) - set(train_dataset_labelled.uq_idxs)
-    train_dataset_unlabelled = subsample_dataset(deepcopy(whole_training_set), np.array(list(unlabelled_indices)))
-
-    # Get test set for all classes
-    test_dataset = FGVCAircraft(root=aircraft_root, transform=test_transform, split='test')
-
-    # Either split train into train and val or use test set as val
-    train_dataset_labelled = train_dataset_labelled_split if split_train_val else train_dataset_labelled
-    val_dataset_labelled = val_dataset_labelled_split if split_train_val else None
-
-    all_datasets = {
-        'train_labelled': train_dataset_labelled,
-        'train_unlabelled': train_dataset_unlabelled,
-        'val': val_dataset_labelled,
-        'test': test_dataset,
-    }
-
-    return all_datasets
 if __name__ == '__main__':
 
-    x = get_aircraft_datasets_family(None, None, split_train_val=False)
+    x = get_aircraft_datasets(None, None, split_train_val=False)
 
     print('Printing lens...')
     for k, v in x.items():

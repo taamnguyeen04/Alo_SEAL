@@ -1,18 +1,16 @@
 import os
 import pandas as pd
 import numpy as np
+import torch
 from copy import deepcopy
 
 from torchvision.datasets.folder import default_loader
 from torchvision.datasets.utils import download_url
 from torch.utils.data import Dataset
 
-import sys
 from data.data_utils import subsample_instances
 from config import cub_root
 
-from birds_category import trees as birds_category_list
-from birds_category import get_order_family_target_np as get_birds_order_family_target
 
 class CustomCub2011(Dataset):
     base_folder = 'CUB_200_2011/images'
@@ -20,7 +18,7 @@ class CustomCub2011(Dataset):
     filename = 'CUB_200_2011.tgz'
     tgz_md5 = '97eceeb196236b17998738112f37df78'
 
-    def __init__(self, root, train=True, transform=None, target_transform=None, loader=default_loader, download=True, label_level = 'species'):
+    def __init__(self, root, train=True, transform=None, target_transform=None, loader=default_loader, download=True):
 
         self.root = os.path.expanduser(root)
         self.transform = transform
@@ -29,7 +27,7 @@ class CustomCub2011(Dataset):
         self.loader = loader
         self.train = train
 
-        self.label_level = label_level
+
         if download:
             self._download()
 
@@ -50,18 +48,11 @@ class CustomCub2011(Dataset):
         data = images.merge(image_class_labels, on='img_id')
         self.data = data.merge(train_test_split, on='img_id')
 
-        if self.train == True:
+        if self.train:
             self.data = self.data[self.data.is_training_img == 1]
-        elif self.train == False:
+        else:
             self.data = self.data[self.data.is_training_img == 0]
-        elif self.train == 'all':
-            self.data = self.data
-            
-        self.data['species'] = self.data.target
-        if self.label_level == 'family':
-            _, self.data.target = get_birds_order_family_target(np.array(self.data.target))
-        elif self.label_level == 'order':
-            self.data.target, _ = get_birds_order_family_target(np.array(self.data.target))
+
     def _check_integrity(self):
         try:
             self._load_metadata()
@@ -115,47 +106,22 @@ def subsample_dataset(dataset, idxs):
 
     return dataset
 
-class TargetTransform:
-    def __init__(self, transform_dict):
-        self.transform_dict = transform_dict
-
-    def __call__(self, x):
-        return self.transform_dict[x]
 
 def subsample_classes(dataset, include_classes=range(160)):
-    include_classes_cub = np.array(include_classes) + 1  # CUB classes are indexed 1 --> 200
 
-    cls_idxs = [
-        x for x, (_, r) in enumerate(dataset.data.iterrows())
-        if int(r['target']) in include_classes_cub
-    ]
+    include_classes_cub = np.array(include_classes) + 1     # CUB classes are indexed 1 --> 200 instead of 0 --> 199
+    cls_idxs = [x for x, (_, r) in enumerate(dataset.data.iterrows()) if int(r['target']) in include_classes_cub]
 
-    # Construct the class index mapping
-    target_xform_dict = {k: i for i, k in enumerate(include_classes)}
+    # TODO: For now have no target transform
+    target_xform_dict = {}
+    for i, k in enumerate(include_classes):
+        target_xform_dict[k] = i
 
-    # Subsample the dataset
     dataset = subsample_dataset(dataset, cls_idxs)
 
-    # Replace lambda with a picklable callable object
-    dataset.target_transform = TargetTransform(target_xform_dict)
+    dataset.target_transform = lambda x: target_xform_dict[x]
 
     return dataset
-
-# def subsample_classes(dataset, include_classes=range(160)):
-
-#     include_classes_cub = np.array(include_classes) + 1     # CUB classes are indexed 1 --> 200 instead of 0 --> 199
-#     cls_idxs = [x for x, (_, r) in enumerate(dataset.data.iterrows()) if int(r['target']) in include_classes_cub]
-
-#     # TODO: For now have no target transform
-#     target_xform_dict = {}
-#     for i, k in enumerate(include_classes):
-#         target_xform_dict[k] = i
-
-#     dataset = subsample_dataset(dataset, cls_idxs)
-
-#     dataset.target_transform = lambda x: target_xform_dict[x]
-
-#     return dataset
 
 
 def get_train_val_indices(train_dataset, val_split=0.2):
@@ -178,8 +144,86 @@ def get_train_val_indices(train_dataset, val_split=0.2):
     return train_idxs, val_idxs
 
 
+def _resolve_cub_split_dir(imb_ratio):
+    imb_ratio = int(imb_ratio)
+    ssb_dir = os.path.join('data_uq_idxs_bacon', f'cub200_ssb_k100_imb{imb_ratio}')
+    if os.path.isdir(ssb_dir):
+        return ssb_dir
+    legacy_dir = os.path.join('data_uq_idxs_bacon', f'cub200_k100_imb{imb_ratio}')
+    if os.path.isdir(legacy_dir):
+        return legacy_dir
+    raise FileNotFoundError(f'Precomputed CUB imbalance split not found: {ssb_dir} (or {legacy_dir})')
+
+
+def get_cub_imb_class_splits(imb_ratio):
+    """Known/novel classes read straight from the precomputed CUB LT split.
+
+    Prefers the unified SSB-LT split (cub200_ssb_k100_imb{IR}) when present,
+    falling back to legacy cub200_k100_imb{IR}. Positional indices in the .pt
+    files address the sorted-image_id train ordering with 0-based targets.
+    """
+    imb_ratio = int(imb_ratio)
+    split_dir = _resolve_cub_split_dir(imb_ratio)
+    print(f'[SPLIT] CUB LT split_dir={split_dir}', flush=True)
+    l_k = torch.load(os.path.join(split_dir, 'l_k_uq_idxs.pt'),
+                     map_location='cpu', weights_only=False)
+    unl_k = torch.load(os.path.join(split_dir, 'unl_k_uq_idxs.pt'),
+                       map_location='cpu', weights_only=False)
+    unl_unk = torch.load(os.path.join(split_dir, 'unl_unk_uq_idxs.pt'),
+                         map_location='cpu', weights_only=False)
+
+    txt_dir = os.path.join(cub_root, 'CUB_200_2011')
+    labels, is_train = {}, {}
+    with open(os.path.join(txt_dir, 'image_class_labels.txt')) as f:
+        for line in f:
+            k, v = line.split()
+            labels[int(k)] = int(v) - 1
+    with open(os.path.join(txt_dir, 'train_test_split.txt')) as f:
+        for line in f:
+            k, v = line.split()
+            is_train[int(k)] = int(v)
+    targets = np.array([labels[i] for i in sorted(labels) if is_train.get(i) == 1])
+
+    known = sorted(set(targets[np.asarray(l_k)].tolist())
+                   | set(targets[np.asarray(unl_k)].tolist()))
+    novel = sorted(set(targets[np.asarray(unl_unk)].tolist()))
+    assert len(known) == 100 and len(novel) == 100, \
+        f'imb{imb_ratio}: expected 100/100 classes, got {len(known)}/{len(novel)}'
+    assert not (set(known) & set(novel)), 'imb split known/novel overlap!'
+    return known, novel
+
+
 def get_cub_datasets(train_transform, test_transform, train_classes=range(160), prop_train_labels=0.8,
-                    split_train_val=False, seed=0, download=False):
+                    split_train_val=False, seed=0, download=False, imb_ratio=None):
+
+    if imb_ratio is not None:
+        if not isinstance(imb_ratio, int):
+            imb_ratio = int(imb_ratio)
+
+        split_dir = _resolve_cub_split_dir(imb_ratio)
+
+        l_k = np.array(torch.load(os.path.join(split_dir, 'l_k_uq_idxs.pt'),
+                                    map_location='cpu', weights_only=False))
+        unl_k = np.array(torch.load(os.path.join(split_dir, 'unl_k_uq_idxs.pt'),
+                                    map_location='cpu', weights_only=False))
+        unl_unk = np.array(torch.load(os.path.join(split_dir, 'unl_unk_uq_idxs.pt'),
+                                      map_location='cpu', weights_only=False))
+
+        whole_training_set = CustomCub2011(root=cub_root, transform=train_transform, train=True, download=download)
+        train_dataset_labelled = subsample_dataset(deepcopy(whole_training_set), l_k)
+        train_dataset_unlabelled = subsample_dataset(
+            deepcopy(whole_training_set),
+            np.concatenate([unl_k, unl_unk]).astype(np.int64)
+        )
+        test_dataset = CustomCub2011(root=cub_root, transform=test_transform, train=False)
+
+        all_datasets = {
+            'train_labelled': train_dataset_labelled,
+            'train_unlabelled': train_dataset_unlabelled,
+            'val': None,
+            'test': test_dataset,
+        }
+        return all_datasets
 
     np.random.seed(seed)
 
@@ -217,147 +261,10 @@ def get_cub_datasets(train_transform, test_transform, train_classes=range(160), 
 
     return all_datasets
 
-def get_cub_aug_datasets(train_transform, test_transform, train_classes=range(160), prop_train_labels=0.8,
-                    split_train_val=False, seed=0, download=False):
-
-    np.random.seed(seed)
-
-    # Init entire training set
-    whole_training_set = CustomCub2011(root=cub_root, transform=train_transform, train='all', download=download)
-
-    # Get labelled training set which has subsampled classes, then subsample some indices from that
-    train_dataset_labelled = subsample_classes(deepcopy(whole_training_set), include_classes=train_classes)
-    subsample_indices = subsample_instances(train_dataset_labelled, prop_indices_to_subsample=prop_train_labels)
-    train_dataset_labelled = subsample_dataset(train_dataset_labelled, subsample_indices)
-
-    # Split into training and validation sets
-    train_idxs, val_idxs = get_train_val_indices(train_dataset_labelled)
-    train_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), train_idxs)
-    val_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), val_idxs)
-    val_dataset_labelled_split.transform = test_transform
-
-    # Get unlabelled data
-    unlabelled_indices = set(whole_training_set.uq_idxs) - set(train_dataset_labelled.uq_idxs)
-    train_dataset_unlabelled = subsample_dataset(deepcopy(whole_training_set), np.array(list(unlabelled_indices)))
-    
-    # Either split train into train and val or use test set as val
-    train_dataset_labelled = train_dataset_labelled_split if split_train_val else train_dataset_labelled
-    val_dataset_labelled = val_dataset_labelled_split if split_train_val else None
-
-    # Get test set for all classes
-    test_dataset = CustomCub2011(root=cub_root, transform=test_transform, train=True)
-    
-    test_dataset_labelled = subsample_classes(deepcopy(test_dataset), include_classes=train_classes)
-    test_subsample_indices = subsample_instances(test_dataset_labelled, prop_indices_to_subsample=prop_train_labels)
-    test_dataset_labelled = subsample_dataset(test_dataset_labelled, test_subsample_indices)
-
-    # Split into training and validation sets
-    train_idxs, val_idxs = get_train_val_indices(test_dataset_labelled)
-
-
-    # Get unlabelled data
-    test_unlabelled_indices = set(test_dataset.uq_idxs) - set(test_dataset_labelled.uq_idxs)
-    test_dataset_unlabelled = subsample_dataset(deepcopy(test_dataset), np.array(list(test_unlabelled_indices)))
-
-    
-
-    all_datasets = {
-        'train_labelled': train_dataset_labelled,
-        'train_unlabelled': train_dataset_unlabelled,
-        'val': val_dataset_labelled,
-        'test': test_dataset_unlabelled,
-    }
-
-    return all_datasets
-
-
-def get_cub_family_datasets(train_transform, test_transform, train_classes=range(19), prop_train_labels=0.8,
-                    split_train_val=False, seed=0, download=False, label_level = 'family'):
-
-    np.random.seed(seed)
-
-    # Init entire training set
-    whole_training_set = CustomCub2011(root=cub_root, transform=train_transform, train=True, download=download, label_level=label_level)
-
-    # Get labelled training set which has subsampled classes, then subsample some indices from that
-    train_dataset_labelled = subsample_classes(deepcopy(whole_training_set), include_classes=train_classes)
-    subsample_indices = subsample_instances(train_dataset_labelled, prop_indices_to_subsample=prop_train_labels)
-    train_dataset_labelled = subsample_dataset(train_dataset_labelled, subsample_indices)
-
-    # Split into training and validation sets
-    train_idxs, val_idxs = get_train_val_indices(train_dataset_labelled)
-    train_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), train_idxs)
-    val_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), val_idxs)
-    val_dataset_labelled_split.transform = test_transform
-
-    # Get unlabelled data
-    unlabelled_indices = set(whole_training_set.uq_idxs) - set(train_dataset_labelled.uq_idxs)
-    train_dataset_unlabelled = subsample_dataset(deepcopy(whole_training_set), np.array(list(unlabelled_indices)))
-
-    # Get test set for all classes
-    test_dataset = CustomCub2011(root=cub_root, transform=test_transform, train=False)
-
-    # Either split train into train and val or use test set as val
-    train_dataset_labelled = train_dataset_labelled_split if split_train_val else train_dataset_labelled
-    val_dataset_labelled = val_dataset_labelled_split if split_train_val else None
-
-    all_datasets = {
-        'train_labelled': train_dataset_labelled,
-        'train_unlabelled': train_dataset_unlabelled,
-        'val': val_dataset_labelled,
-        'test': test_dataset,
-    }
-
-    return all_datasets
-
-
-def get_cub_order_datasets(train_transform, test_transform, train_classes=range(7), prop_train_labels=0.8,
-                    split_train_val=False, seed=0, download=False, label_level = 'order'):
-
-    np.random.seed(seed)
-
-    # Init entire training set
-    whole_training_set = CustomCub2011(root=cub_root, transform=train_transform, train=True, download=download, label_level=label_level)
-
-    # Get labelled training set which has subsampled classes, then subsample some indices from that
-    train_dataset_labelled = subsample_classes(deepcopy(whole_training_set), include_classes=train_classes)
-    subsample_indices = subsample_instances(train_dataset_labelled, prop_indices_to_subsample=prop_train_labels)
-    train_dataset_labelled = subsample_dataset(train_dataset_labelled, subsample_indices)
-
-    # Split into training and validation sets
-    train_idxs, val_idxs = get_train_val_indices(train_dataset_labelled)
-    train_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), train_idxs)
-    val_dataset_labelled_split = subsample_dataset(deepcopy(train_dataset_labelled), val_idxs)
-    val_dataset_labelled_split.transform = test_transform
-
-    # Get unlabelled data
-    unlabelled_indices = set(whole_training_set.uq_idxs) - set(train_dataset_labelled.uq_idxs)
-    train_dataset_unlabelled = subsample_dataset(deepcopy(whole_training_set), np.array(list(unlabelled_indices)))
-
-    # Get test set for all classes
-    test_dataset = CustomCub2011(root=cub_root, transform=test_transform, train=False)
-
-    # Either split train into train and val or use test set as val
-    train_dataset_labelled = train_dataset_labelled_split if split_train_val else train_dataset_labelled
-    val_dataset_labelled = val_dataset_labelled_split if split_train_val else None
-
-    all_datasets = {
-        'train_labelled': train_dataset_labelled,
-        'train_unlabelled': train_dataset_unlabelled,
-        'val': val_dataset_labelled,
-        'test': test_dataset,
-    }
-
-    return all_datasets
-
-
-
 if __name__ == '__main__':
 
-    # x = get_cub_family_datasets(None, None, split_train_val=False,
-    #                      train_classes=range(19), prop_train_labels=0.5)
-    x = get_cub_family_datasets(None, None, split_train_val=False,
-                         train_classes=range(7), prop_train_labels=0.5, label_level='order')
+    x = get_cub_datasets(None, None, split_train_val=False,
+                         train_classes=range(100), prop_train_labels=0.5)
 
     print('Printing lens...')
     for k, v in x.items():

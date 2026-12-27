@@ -5,9 +5,6 @@ import numpy as np
 from data.data_utils import subsample_instances
 from config import cifar_10_root, cifar_100_root
 
-from cifar100_category import coarse_labels as cifar100_category_list
-from cifar100_category import get_order_family_target_np as get_cifar100_order_family_target
-
 
 class CustomCIFAR10(CIFAR10):
 
