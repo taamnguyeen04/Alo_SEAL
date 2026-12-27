@@ -223,7 +223,8 @@ def _build_cifar100_lt_datasets(train_tf, test_tf, imb_ratio: int):
     du = uk + un
 
     c_root = _normalize_cifar_root(cifar_100_root)
-    tr_train_view = CustomCIFAR100(root=c_root, train=True, transform=train_tf, download=False)
+    need_dl = not os.path.isdir(os.path.join(c_root, "cifar-100-python"))
+    tr_train_view = CustomCIFAR100(root=c_root, train=True, transform=train_tf, download=need_dl)
     tr_test_view = CustomCIFAR100(root=c_root, train=True, transform=test_tf, download=False)
     te_full = CustomCIFAR100(root=c_root, train=False, transform=test_tf, download=False)
 

@@ -28,6 +28,39 @@ python sowf_a6000/train_seal_sowf.py --run_name seal_cub_s0_swgcd --dataset cub 
 (Replace `--dataset` with `aircraft`, `scars`, `cifar100`, `imagenet_100`, `herbarium_19`, or `rp2k`.)
 *(Datasets without an official taxonomy tree in SEAL — `cifar100`, `imagenet_100`, `herbarium_19`, `rp2k` — automatically build a zero-leakage 2-level coarse hierarchy from epoch-0 `D_L` class centroids.)*
 
+## Kaggle GPU (Push & Run)
+- **`kaggle_run_seal.py`**: Tự động định vị dataset dưới `/kaggle/input` (`cub`, `scars`, `aircraft`, `cifar100`, `imagenet_100`, `herbarium_19`, `rp2k`), chạy `sowf_a6000/train_seal_sowf.py` và tự động chạy `sowf_a6000/eval_full_mmf.py` cuối phiên.
+- **`kaggle_push_seal.py`**: Đóng gói code + taxonomy + split thành bundle self-contained, kiểm tra `--dry_run` rồi push thẳng lên Kaggle GPU.
+
+```bash
+# Kiểm tra trước khi push (không tốn quota)
+python kaggle_push_seal.py --run_name cub_s0_swgcd --dataset cub --imb_ratio 10 --epochs 100 --srd_weight 2.0 --adaptive_srd --dry_run
+
+# Push chạy thật lên Kaggle GPU (CUB-200 IR=10, SW-GCD)
+python kaggle_push_seal.py --run_name cub_s0_swgcd --dataset cub --imb_ratio 10 --epochs 100 --srd_weight 2.0 --adaptive_srd
+
+# Push Herbarium-19 hoặc ImageNet-100 (tự động gắn đúng dataset slug)
+python kaggle_push_seal.py --run_name herb_s0_swgcd --dataset herbarium_19 --epochs 100 --srd_weight 2.0 --adaptive_srd
+python kaggle_push_seal.py --run_name in100_s0_swgcd --dataset imagenet_100 --epochs 100 --srd_weight 2.0 --adaptive_srd
+```
+
+## Modal GPU (Single Job & Parallel Wave)
+- **`modal_train_seal.py`**: Dùng chung Volume `bacon-storage`, hỗ trợ `--gpu T4|L4|A10G|A100`, preflight check cờ CLI trước khi tốn tiền GPU, tự commit volume sau mỗi milestone và xuất bảng MMF đầy đủ.
+
+```bash
+# 0. Chuẩn bị cache DINOv2 + CIFAR-100 (chạy 1 lần)
+modal run modal_train_seal.py::prep_cache
+
+# 1. Chạy 1 job lẻ (detached)
+modal run --detach modal_train_seal.py::launch --run-name seal_cub_ir10_s0_swgcd --dataset cub --imb-ratio 10 --epochs 100 --srd-weight 2.0 --adaptive-srd --gpu T4
+
+# 2. Chạy song song nguyên wave (CUB / Cars / Aircraft / CIFAR-100)
+modal run --detach modal_train_seal.py::launch_wave --gpu T4
+
+# 3. Xem bảng tổng hợp kết quả bất kỳ lúc nào
+modal run modal_train_seal.py::summarize
+```
+
 ## Tests
 ```bash
 python tests/test_seal_sowf.py
