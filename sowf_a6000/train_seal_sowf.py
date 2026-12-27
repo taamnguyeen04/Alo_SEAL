@@ -504,6 +504,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--val_frac", type=float, default=0.0, help="Stratified holdout of D_L for unbiased Sigma_W")
     p.add_argument("--eval_epochs", type=str, default="", help="Comma-separated 1-based milestone epochs")
     p.add_argument("--out_root", type=str, required=True)
+    p.add_argument("--save_ckpt", action="store_true", default=True, help="Save last.pt, best_du.pt, and best_test.pt")
+    p.add_argument("--no_save_ckpt", action="store_true", default=False, help="Disable saving .pt checkpoints")
     p.add_argument("--overwrite", action="store_true", default=False)
     return p
 
@@ -700,6 +702,9 @@ def main() -> None:
     curve_path = out_dir / "epoch_curve.csv"
     curve_rows: List[dict] = []
     t_start = time.time()
+    do_save_ckpt = bool(args.save_ckpt and not args.no_save_ckpt)
+    best_du_score, best_du_epoch = -1.0, -1
+    best_test_score, best_test_epoch = -1.0, -1
 
     xl = yl = xu = lu = yu = xt = lt = yt = None
 
@@ -913,6 +918,35 @@ def main() -> None:
                 f"DU: RAW+CW={ev.get('raw_du_cw_mac', -1):.2f} PLDA+CW={ev.get('plda_du_cw_mac', -1):.2f}",
                 flush=True,
             )
+            if do_save_ckpt:
+                base_ckpt = {
+                    "host": "SEAL",
+                    "epoch": ep1,
+                    "model": model.state_dict(),
+                    "M_sf": M_sf.detach().cpu() if M_sf is not None else None,
+                    "M_fo": M_fo.detach().cpu() if M_fo is not None else None,
+                    "sowf_buf": sowf_buf.state_dict() if sowf_buf is not None else None,
+                    "num_known": K,
+                    "num_classes": C,
+                    "metrics": ev,
+                    "args": vars(args),
+                }
+                last_ckpt = {
+                    **base_ckpt,
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                }
+                torch.save(last_ckpt, out_dir / "last.pt")
+                du_score = float(ev.get("plda_du_cw_mac", ev.get("raw_du_cw_mac", -1.0)))
+                te_score = float(ev.get("plda_te_cw", ev.get("raw_te_cw", ev.get("head_te_mac", -1.0))))
+                if du_score > best_du_score:
+                    best_du_score, best_du_epoch = du_score, ep1
+                    torch.save(base_ckpt, out_dir / "best_du.pt")
+                    print(f"  [CKPT] saved best_du.pt (ep={ep1}, DU PLDA+CW={du_score:.2f})", flush=True)
+                if te_score > best_test_score:
+                    best_test_score, best_test_epoch = te_score, ep1
+                    torch.save(base_ckpt, out_dir / "best_test.pt")
+                    print(f"  [CKPT] saved best_test.pt (ep={ep1}, Test PLDA+CW={te_score:.2f})", flush=True)
 
     # Save final compact float16 features + summary.json
     np.savez_compressed(
@@ -934,6 +968,10 @@ def main() -> None:
         "anchor_alpha": args.anchor_alpha,
         "sowf_refresh": args.sowf_refresh,
         "adaptive_srd": args.adaptive_srd,
+        "best_du_epoch": best_du_epoch,
+        "best_du_score": round(best_du_score, 4),
+        "best_test_epoch": best_test_epoch,
+        "best_test_score": round(best_test_score, 4),
         "final_metrics": curve_rows[-1] if curve_rows else {},
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
