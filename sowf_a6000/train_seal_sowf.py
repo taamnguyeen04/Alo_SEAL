@@ -3,7 +3,8 @@
 Plug-and-Play integration matching BaCon, SimGCD, and Alo_SelEx (sowf-a6000-v1):
   - Supports ALL unified LT benchmarks: {cub, aircraft, scars, cifar100, imagenet_100, herbarium_19, rp2k}.
   - Supports --imb_ratio {1, 10, 20, 50, 100, 150} using the EXACT same splits (`data_uq_idxs_bacon/` & `splits/`).
-  - Official SEAL hierarchy (3-level for cub/aircraft, 2-level for scars).
+  - Official SEAL hierarchy (3-level for cub/aircraft, 2-level for scars) with EXACT un-remapping so
+    remapped species indices [0..K-1 known, K..C-1 novel] always look up their true original taxonomy.
   - For non-hierarchical benchmarks (cifar100, imagenet_100, herbarium_19, rp2k), builds a strictly
     zero-leakage 2-level pseudo-hierarchy from epoch-0 D_L class centroids (K-means into coarse groups).
   - Module 1 (0-train post-hoc): PLDA / Hyb50 + Cap-Ward (EB-Ward) on BOTH Test and D_U.
@@ -24,7 +25,7 @@ import tempfile
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -38,18 +39,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from aircraft_category import get_order_family_target as get_aircraft_order_family_target
 from aircraft_category import trees as aircraft_category_list
 from backbone_adapter import (
     forward_blocks_from,
     forward_frozen_prefix,
+    iter_blocks,
     load_backbone,
     set_finetune_blocks,
     split_cls_patches,
 )
-from birds_category import get_order_family_target as get_birds_order_family_target
 from birds_category import trees as birds_category_list
-from cars_category import get_order_family_target as get_cars_order_family_target
 from cars_category import trees as cars_category_list
 from config import cifar_100_root
 from data.augmentations import get_transform
@@ -84,6 +83,42 @@ class _DictRemap:
         return self.mapping[int(x)]
 
 
+class _RemappedTaxonomyMapper:
+    """Maps REMAPPED species IDs [0..C-1] -> original species ID -> true (order, [family]) IDs.
+
+    Device-agnostic (returns CPU LongTensors) so it works identically on CPU and CUDA,
+    and matches original SEAL's 1-indexed `trees` tables even after Known/Novel remapping.
+    """
+
+    def __init__(
+        self,
+        orig_classes: Sequence[int],
+        trees: Sequence[Sequence[int]],
+        *,
+        order_col: int,
+        family_col: Optional[int] = None,
+    ) -> None:
+        c = len(orig_classes)
+        self.order_lut = np.zeros(c, dtype=np.int64)
+        self.family_lut = np.zeros(c, dtype=np.int64) if family_col is not None else None
+        for remapped_id, orig_cls in enumerate(orig_classes):
+            row = trees[int(orig_cls)]
+            self.order_lut[remapped_id] = int(row[order_col]) - 1
+            if self.family_lut is not None and family_col is not None:
+                self.family_lut[remapped_id] = int(row[family_col]) - 1
+
+    def __call__(self, remapped_labels):
+        if torch.is_tensor(remapped_labels):
+            idx = remapped_labels.detach().cpu().numpy().astype(np.int64)
+        else:
+            idx = np.asarray(remapped_labels, dtype=np.int64)
+        orders = torch.as_tensor(self.order_lut[idx], dtype=torch.long)
+        if self.family_lut is not None:
+            families = torch.as_tensor(self.family_lut[idx], dtype=torch.long)
+            return orders, families
+        return orders
+
+
 class _PseudoOrderMapper:
     """Zero-leakage 2-level coarse taxonomy built strictly from epoch-0 D_L centroids."""
 
@@ -104,7 +139,7 @@ class _LabelSmoothingLoss(nn.Module):
     def forward(self, inputs: torch.Tensor, target: torch.Tensor, similarity: torch.Tensor, smoothing: float = 0.5) -> torch.Tensor:
         one_hot = F.one_hot(target, inputs.size(1)).float()
         target_smooth = one_hot * (1.0 - smoothing) + smoothing * similarity
-        return F.cross_entropy(inputs, target_smooth)
+        return F.cross_entropy(inputs.float(), target_smooth)
 
 
 def _hierarchical_similarity(
@@ -173,71 +208,83 @@ def _normalize_cifar_root(root: str, target_subfolder: str = "cifar-100-python")
 
 
 def _build_cifar100_lt_datasets(train_tf, test_tf, imb_ratio: int):
-    """Exact BaCon / SimGCD / Alo_SelEx CIFAR-100-LT split loader using data_uq_idxs_bacon."""
+    """Exact BaCon / SimGCD / Alo_SelEx CIFAR-100-LT split loader with strict Known->0..K-1 remapping."""
     split_dir = REPO_ROOT / "data_uq_idxs_bacon" / f"cifar100_k80_imb{int(imb_ratio)}"
     if not split_dir.is_dir():
         raise FileNotFoundError(f"Missing CIFAR-100 LT split dir: {split_dir}")
-    l_k = torch.load(split_dir / "l_k_uq_idxs.pt", map_location="cpu", weights_only=False)
-    u_k = torch.load(split_dir / "unl_k_uq_idxs.pt", map_location="cpu", weights_only=False)
-    u_n = torch.load(split_dir / "unl_unk_uq_idxs.pt", map_location="cpu", weights_only=False)
-    l_k = np.asarray(l_k.tolist() if torch.is_tensor(l_k) else l_k, dtype=np.int64)
-    u_k = np.asarray(u_k.tolist() if torch.is_tensor(u_k) else u_k, dtype=np.int64)
-    u_n = np.asarray(u_n.tolist() if torch.is_tensor(u_n) else u_n, dtype=np.int64)
-    u_all = np.concatenate([u_k, u_n], axis=0)
+
+    def _load_idx(fn: str) -> List[int]:
+        obj = torch.load(split_dir / fn, map_location="cpu", weights_only=False)
+        return [int(x) for x in (obj.tolist() if torch.is_tensor(obj) else list(obj))]
+
+    lk = _load_idx("l_k_uq_idxs.pt")
+    uk = _load_idx("unl_k_uq_idxs.pt")
+    un = _load_idx("unl_unk_uq_idxs.pt")
+    du = uk + un
 
     c_root = _normalize_cifar_root(cifar_100_root)
-    base_tr = CustomCIFAR100(root=c_root, train=True, transform=train_tf, download=False)
-    base_te = CustomCIFAR100(root=c_root, train=False, transform=test_tf, download=False)
+    tr_train_view = CustomCIFAR100(root=c_root, train=True, transform=train_tf, download=False)
+    tr_test_view = CustomCIFAR100(root=c_root, train=True, transform=test_tf, download=False)
+    te_full = CustomCIFAR100(root=c_root, train=False, transform=test_tf, download=False)
 
-    def _subset_cifar(src: CustomCIFAR100, idxs: np.ndarray, tf) -> CustomCIFAR100:
-        ds = deepcopy(src)
-        ds.data = src.data[idxs]
-        ds.targets = [int(src.targets[i]) for i in idxs]
-        ds.uq_idxs = idxs.copy()
-        ds.transform = tf
-        return ds
+    all_targets = np.asarray(tr_train_view.targets, dtype=np.int64)
+    known_cls = sorted(int(c) for c in np.unique(all_targets[lk]))
+    novel_cls = sorted(int(c) for c in range(100) if c not in set(known_cls))
+    K, C = len(known_cls), len(known_cls) + len(novel_cls)
+    remap = _DictRemap({cls: i for i, cls in enumerate(known_cls + novel_cls)})
+    for ds in (tr_train_view, tr_test_view, te_full):
+        ds.target_transform = remap
 
-    lab_tr = _subset_cifar(base_tr, l_k, train_tf)
-    unl_tr = _subset_cifar(base_tr, u_all, train_tf)
-    unl_te = _subset_cifar(base_tr, u_all, test_tf)
-    lab_te = _subset_cifar(base_tr, l_k, test_tf)
-    train_dataset = MergedDataset(labelled_dataset=lab_tr, unlabelled_dataset=unl_tr)
-    return train_dataset, base_te, unl_te, lab_te, 80, 100
+    lab_train_ds = Subset(tr_train_view, lk)
+    unl_train_ds = Subset(tr_train_view, du)
+    train_dataset = MergedDataset(labelled_dataset=lab_train_ds, unlabelled_dataset=unl_train_ds)
+    lab_test_ds = Subset(tr_test_view, lk)
+    du_test_ds = Subset(tr_test_view, du)
+    return train_dataset, te_full, du_test_ds, lab_test_ds, K, C
 
 
-def _stratified_holdout_indices(labels: np.ndarray, val_frac: float, seed: int) -> Tuple[np.ndarray, np.ndarray]:
+def _stratified_holdout_indices(labels: np.ndarray, val_frac: float, seed: int) -> Tuple[List[int], List[int]]:
     rng = np.random.default_rng(seed)
-    tr_idx, val_idx = [], []
-    for c in np.unique(labels):
+    tr_idx: List[int] = []
+    val_idx: List[int] = []
+    for c in sorted(int(k) for k in np.unique(labels)):
         idx = np.where(labels == c)[0]
-        rng.shuffle(idx)
-        if len(idx) >= 4:
-            n_val = max(1, int(round(len(idx) * val_frac)))
-            n_val = min(n_val, len(idx) - 2)
-            val_idx.append(idx[:n_val])
-            tr_idx.append(idx[n_val:])
+        perm = rng.permutation(idx)
+        nk = len(perm)
+        if nk >= 4:
+            n_val = max(2, int(round(nk * val_frac)))
+            n_val = min(n_val, nk - 2)
+            val_idx.extend(perm[:n_val].tolist())
+            tr_idx.extend(perm[n_val:].tolist())
         else:
-            tr_idx.append(idx)
-    return np.sort(np.concatenate(tr_idx)), np.sort(np.concatenate(val_idx))
+            tr_idx.extend(perm.tolist())
+    return sorted(tr_idx), sorted(val_idx)
 
 
-def _clone_tail_blocks(backbone: nn.Module, grad_from_block: int):
-    tail = nn.ModuleList([deepcopy(b) for b in backbone.blocks[grad_from_block:]])
+def clone_tail_blocks(backbone: nn.Module, grad_from_block: int) -> Tuple[nn.ModuleList, nn.Module]:
+    """BlockChunk-safe tail clone matching SimGCD sowf-a6000-v1 (preserves backbone device)."""
+    dev = next(backbone.parameters()).device
+    tail = nn.ModuleList([deepcopy(blk) for i, blk in enumerate(iter_blocks(backbone)) if i >= grad_from_block])
     norm = deepcopy(backbone.norm)
     for m in (tail, norm):
         m.eval()
         for p in m.parameters():
             p.requires_grad = False
-    return tail, norm
+    return tail.to(dev), norm.to(dev)
 
 
 @torch.no_grad()
-def _forward_cloned_cls(prefix_tokens: torch.Tensor, tail_blocks: nn.ModuleList, norm: nn.Module) -> torch.Tensor:
+def forward_cloned_cls(
+    prefix_tokens: torch.Tensor,
+    tail_blocks: nn.ModuleList,
+    norm: nn.Module,
+    backbone: nn.Module,
+) -> torch.Tensor:
     h = prefix_tokens
     for blk in tail_blocks:
         h = blk(h)
     h = norm(h)
-    cls_tok, _ = split_cls_patches(h, tail_blocks[0])
+    cls_tok, _ = split_cls_patches(h, backbone)
     return cls_tok
 
 
@@ -256,7 +303,7 @@ def extract_seal_features_and_logits(
         x = batch[0].to(DEVICE, non_blocking=True)
         y = batch[1]
         y_np = y.cpu().numpy() if torch.is_tensor(y) else np.asarray(y)
-        with torch.cuda.amp.autocast(enabled=amp_ok):
+        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_ok):
             raw_cls = model.backbone(x)
             emb = model.features(raw_cls)
             if isinstance(model, vit_threeHeads_v2):
@@ -269,7 +316,11 @@ def extract_seal_features_and_logits(
         logits.append(sp_out.float().cpu().numpy())
         labels.append(y_np.astype(np.int64).reshape(-1))
     model.train(was_training)
-    return np.concatenate(feats, axis=0), np.concatenate(logits, axis=0), np.concatenate(labels, axis=0)
+    return (
+        np.concatenate(feats, axis=0).astype(np.float32),
+        np.concatenate(logits, axis=0).astype(np.float32),
+        np.concatenate(labels, axis=0).astype(np.int64),
+    )
 
 
 def _compute_scale_matched_tau(
@@ -281,7 +332,7 @@ def _compute_scale_matched_tau(
     seed: int = 0,
 ) -> Tuple[float, float]:
     rng = np.random.default_rng(seed)
-    idx = rng.choice(len(x_du), size=min(256, len(x_du)), replace=False)
+    idx = rng.choice(len(x_du), size=min(1024, len(x_du)), replace=False)
     xs = x_du[idx]
     sowf = SpectralOpenWorldFilter(mode="dual_pow", shrinkage="oas", dual_beta=dual_beta, class_balanced_w=True)
     tr = sowf.fit(x_lab, y_lab, x_du)
@@ -311,27 +362,28 @@ def _build_pseudo_taxonomy(xl: np.ndarray, yl: np.ndarray, num_known: int, num_s
 
 
 def _init_hierarchy_matrices(
-    dataset_name: str,
     train_classes: List[int],
     num_species: int,
     num_families: int,
     num_orders: int,
     order_family_fn: Callable,
     is_three_level: bool,
+    device: Optional[torch.device] = None,
 ):
+    dev = DEVICE if device is None else device
     known_families, known_orders = set(), set()
+    tr_set = set(int(c) for c in train_classes)
     if is_three_level:
-        M_sf = torch.zeros(num_species, num_families, device=DEVICE)
-        M_fo = torch.zeros(num_families, num_orders, device=DEVICE)
+        M_sf = torch.zeros(num_species, num_families, device=dev)
+        M_fo = torch.zeros(num_families, num_orders, device=dev)
         for sp_idx in train_classes:
             o_t, f_t = order_family_fn([sp_idx])
             o_i, f_i = int(o_t.item()), int(f_t.item())
-            if 0 <= sp_idx < num_species and 0 <= f_i < num_families and 0 <= o_i < num_orders:
-                M_sf[sp_idx, f_i] = 1.0
-                M_fo[f_i, o_i] = 1.0
-                known_families.add(f_i)
-                known_orders.add(o_i)
-        tr_set = set(int(c) for c in train_classes)
+            assert 0 <= f_i < num_families and 0 <= o_i < num_orders, (sp_idx, f_i, o_i)
+            M_sf[sp_idx, f_i] = 1.0
+            M_fo[f_i, o_i] = 1.0
+            known_families.add(f_i)
+            known_orders.add(o_i)
         for sp_idx in range(num_species):
             if sp_idx not in tr_set:
                 M_sf[sp_idx] = 1.0 / float(num_families)
@@ -340,14 +392,13 @@ def _init_hierarchy_matrices(
                 M_fo[f_idx] = 1.0 / float(num_orders)
         return M_sf, M_fo, known_families, known_orders
 
-    M_sf = torch.zeros(num_species, num_orders, device=DEVICE)
+    M_sf = torch.zeros(num_species, num_orders, device=dev)
     for sp_idx in train_classes:
         o_t = order_family_fn([sp_idx])
         o_i = int(o_t.item())
-        if 0 <= sp_idx < num_species and 0 <= o_i < num_orders:
-            M_sf[sp_idx, o_i] = 1.0
-            known_orders.add(o_i)
-    tr_set = set(int(c) for c in train_classes)
+        assert 0 <= o_i < num_orders, (sp_idx, o_i)
+        M_sf[sp_idx, o_i] = 1.0
+        known_orders.add(o_i)
     for sp_idx in range(num_species):
         if sp_idx not in tr_set:
             M_sf[sp_idx] = 1.0 / float(num_orders)
@@ -420,8 +471,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--weight_decay", type=float, default=5e-5)
     p.add_argument("--sup_weight", type=float, default=0.35)
     p.add_argument("--memax_weight", type=float, default=1.0)
+    p.add_argument("--memax_weight_1", type=float, default=0.0)
+    p.add_argument("--memax_weight_2", type=float, default=0.0)
     p.add_argument("--kl_temp", type=float, default=1.5)
     p.add_argument("--kl_weight", type=float, default=1.0)
+    p.add_argument("--sim_alpha", type=float, default=0.3)
+    p.add_argument("--sim_beta", type=float, default=0.3)
+    p.add_argument("--sim_gamma", type=float, default=0.3)
+    p.add_argument("--hyper_start_epoch", type=int, default=0)
+    p.add_argument("--hyper_end_epoch", type=int, default=None)
     p.add_argument("--unsupervised_smoothing", type=float, default=1.0)
     p.add_argument("--warmup_teacher_temp", type=float, default=0.07)
     p.add_argument("--teacher_temp", type=float, default=0.04)
@@ -481,18 +539,19 @@ def main() -> None:
     train_tf, test_tf = get_transform("imagenet", image_size=224, args=s_args)
     train_tf = ContrastiveLearningViewGenerator(base_transform=train_tf, n_views=2)
 
+    orig_classes: List[int]
     if args.dataset == "cifar100":
         ir = int(args.imb_ratio or 100)
         train_dataset, test_dataset, unlabelled_test_ds, labelled_test_ds, K, C = _build_cifar100_lt_datasets(train_tf, test_tf, ir)
+        orig_classes = list(range(C))
         train_classes_list = list(range(K))
-        remap_fn = None
     else:
         s_args = get_class_splits(s_args)
         K = len(s_args.train_classes)
         C = K + len(s_args.unlabeled_classes)
         train_dataset, test_dataset, unlabelled_test_ds, datasets = get_datasets(args.dataset, train_tf, test_tf, s_args)
-        orig_classes = list(s_args.train_classes) + list(s_args.unlabeled_classes)
-        remap_fn = _DictRemap({int(cls): i for i, cls in enumerate(orig_classes)})
+        orig_classes = [int(cls) for cls in list(s_args.train_classes) + list(s_args.unlabeled_classes)]
+        remap_fn = _DictRemap({orig_cls: i for i, orig_cls in enumerate(orig_classes)})
         for ds in (train_dataset.labelled_dataset, train_dataset.unlabelled_dataset, test_dataset, unlabelled_test_ds, datasets["train_labelled"]):
             if ds is not None:
                 ds.target_transform = remap_fn
@@ -532,23 +591,23 @@ def main() -> None:
     backbone = load_backbone(backbone_key, pretrained=True)
     set_finetune_blocks(backbone, args.grad_from_block)
 
-    # Official taxonomy vs zero-leakage ep0 D_L pseudo-hierarchy
+    # Official taxonomy (with exact un-remapping) vs zero-leakage ep0 D_L pseudo-hierarchy
     is_three_level = args.dataset in THREE_LEVEL_DATASETS
     if args.dataset == "cub":
         num_orders = max(i[1] for i in birds_category_list)
         num_families = max(i[2] for i in birds_category_list)
-        order_family_fn = get_birds_order_family_target
-        print("[TAXONOMY] Official 3-level CUB taxonomy", flush=True)
+        order_family_fn = _RemappedTaxonomyMapper(orig_classes, birds_category_list, order_col=1, family_col=2)
+        print(f"[TAXONOMY] Official 3-level CUB taxonomy (orders={num_orders}, families={num_families}, remapped-safe)", flush=True)
     elif args.dataset == "aircraft":
         num_orders = max(i[2] for i in aircraft_category_list)
         num_families = max(i[1] for i in aircraft_category_list)
-        order_family_fn = get_aircraft_order_family_target
-        print("[TAXONOMY] Official 3-level Aircraft taxonomy", flush=True)
+        order_family_fn = _RemappedTaxonomyMapper(orig_classes, aircraft_category_list, order_col=2, family_col=1)
+        print(f"[TAXONOMY] Official 3-level Aircraft taxonomy (orders={num_orders}, families={num_families}, remapped-safe)", flush=True)
     elif args.dataset == "scars":
         num_orders = max(i[1] for i in cars_category_list)
         num_families = 0
-        order_family_fn = get_cars_order_family_target
-        print("[TAXONOMY] Official 2-level Stanford Cars taxonomy", flush=True)
+        order_family_fn = _RemappedTaxonomyMapper(orig_classes, cars_category_list, order_col=1, family_col=None)
+        print(f"[TAXONOMY] Official 2-level Stanford Cars taxonomy (orders={num_orders}, remapped-safe)", flush=True)
     else:
         num_orders = max(4, min(30, K // 5))
         num_families = 0
@@ -566,10 +625,14 @@ def main() -> None:
         ).to(DEVICE)
 
     # Extract ep0 features once for pseudo-taxonomy (if needed) + SW-GCD anchor/filter
-    xl0, _, yl0 = extract_seal_features_and_logits(model, cov_loader, use_amp=use_amp)
+    xl0_cov, _, yl0_cov = extract_seal_features_and_logits(model, cov_loader, use_amp=use_amp)
     xu0, _, _ = extract_seal_features_and_logits(model, du_eval_loader, use_amp=use_amp)
     if order_family_fn is None:
-        order_family_fn, num_orders = _build_pseudo_taxonomy(xl0, yl0, K, C)
+        if val_len > 0:
+            xl0_all, _, yl0_all = extract_seal_features_and_logits(model, lab_eval_loader, use_amp=use_amp)
+        else:
+            xl0_all, yl0_all = xl0_cov, yl0_cov
+        order_family_fn, num_orders = _build_pseudo_taxonomy(xl0_all, yl0_all, K, C)
 
     # Optimizer (exact SEAL lr grouping)
     params_list = []
@@ -591,16 +654,17 @@ def main() -> None:
 
     optimizer = SGD(params_list, momentum=0.9, weight_decay=args.weight_decay)
     scheduler = lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.lr * 1e-3)
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    warmup_tt_ep = min(int(args.warmup_teacher_temp_epochs), int(args.epochs))
     cluster_criterions = [
-        DistillLoss(args.warmup_teacher_temp_epochs, args.epochs, 2, args.warmup_teacher_temp, args.teacher_temp)
+        DistillLoss(warmup_tt_ep, args.epochs, 2, args.warmup_teacher_temp, args.teacher_temp)
         for _ in range(3)
     ]
     sup_con_crit = SupConLoss()
     smooth_ce = _LabelSmoothingLoss()
 
     M_sf, M_fo, known_families, known_orders = _init_hierarchy_matrices(
-        args.dataset, train_classes_list, C, num_families, num_orders, order_family_fn, is_three_level
+        train_classes_list, C, num_families, num_orders, order_family_fn, is_three_level
     )
 
     # SW-GCD setup (detached online T_t + epoch-0 anchor T_0 on 768-d CLS)
@@ -611,16 +675,16 @@ def main() -> None:
     eff_tau_t = float(args.srd_tau_t)
     if use_srd:
         sowf_buf = OnlineSOWFBuffer(dim=768, mode=args.sowf_mode, shrinkage="oas", dual_beta=args.sowf_beta).to(DEVICE)
-        ep0_blocks, ep0_norm = _clone_tail_blocks(model.backbone, args.grad_from_block)
-        ref_blocks, ref_norm = _clone_tail_blocks(model.backbone, args.grad_from_block)
-        st0 = sowf_buf.refresh(xl0, yl0, xu0, is_epoch0=True)
+        ep0_blocks, ep0_norm = clone_tail_blocks(model.backbone, args.grad_from_block)
+        ref_blocks, ref_norm = clone_tail_blocks(model.backbone, args.grad_from_block)
+        st0 = sowf_buf.refresh(xl0_cov, yl0_cov, xu0, is_epoch0=True)
         if args.adaptive_srd:
             eff_srd_weight = float(args.srd_weight) * ((1.0 - float(st0.get("rho_w", 0.0))) ** 2)
         if args.auto_match_tau and args.sowf_mode == "raw":
-            eff_tau_t, ratio = _compute_scale_matched_tau(xl0, yl0, xu0, args.srd_tau_t, dual_beta=args.sowf_beta, seed=args.seed)
+            eff_tau_t, ratio = _compute_scale_matched_tau(xl0_cov, yl0_cov, xu0, args.srd_tau_t, dual_beta=args.sowf_beta, seed=args.seed)
             print(f"[AUTO-TAU] raw/sowf std ratio={ratio:.3f} -> eff_tau_t={eff_tau_t:.4f}", flush=True)
         print(
-            f"[SOWF ep0] mode={args.sowf_mode} rho_w={st0.get('rho_w', 0.0):.3f} "
+            f"[SOWF ep0] mode={args.sowf_mode} val_cov={val_len > 0} rho_w={st0.get('rho_w', 0.0):.3f} "
             f"eff_w={eff_srd_weight:.3f} eff_tau_t={eff_tau_t:.3f} alpha={args.anchor_alpha:.2f}",
             flush=True,
         )
@@ -636,10 +700,12 @@ def main() -> None:
     curve_rows: List[dict] = []
     t_start = time.time()
 
+    xl = yl = xu = lu = yu = xt = lt = yt = None
+
     for epoch in range(args.epochs):
         ep1 = epoch + 1
         if use_srd and args.sowf_refresh > 0 and epoch > 0 and (epoch % args.sowf_refresh == 0):
-            ref_blocks, ref_norm = _clone_tail_blocks(model.backbone, args.grad_from_block)
+            ref_blocks, ref_norm = clone_tail_blocks(model.backbone, args.grad_from_block)
             xl_e, _, yl_e = extract_seal_features_and_logits(model, cov_loader, use_amp=use_amp)
             xu_e, _, _ = extract_seal_features_and_logits(model, du_eval_loader, use_amp=use_amp)
             st_e = sowf_buf.refresh(xl_e, yl_e, xu_e, is_epoch0=False)
@@ -649,32 +715,32 @@ def main() -> None:
         loss_sum = 0.0
         srd_sum = 0.0
         n_batches = 0
-        memax_list = [0.0, 0.0, args.memax_weight]
+        memax_list = [args.memax_weight_1, args.memax_weight_2, args.memax_weight]
 
         for batch in train_loader:
             images, class_labels, _uq_idxs, mask_lab = batch
             mask_lab = mask_lab[:, 0].to(DEVICE, non_blocking=True).bool()
-            class_labels = class_labels.to(DEVICE, non_blocking=True).long()
+            class_labels_cpu = class_labels.long()
+            class_labels = class_labels_cpu.to(DEVICE, non_blocking=True)
             if is_three_level:
-                order_targets, family_targets = order_family_fn(class_labels.cpu())
-                order_targets = order_targets.to(DEVICE, non_blocking=True).long()
-                family_targets = family_targets.to(DEVICE, non_blocking=True).long()
+                order_targets, family_targets = order_family_fn(class_labels_cpu)
+                order_targets = order_targets.to(DEVICE, non_blocking=True)
+                family_targets = family_targets.to(DEVICE, non_blocking=True)
             else:
-                order_targets = order_family_fn(class_labels.cpu()).to(DEVICE, non_blocking=True).long()
+                order_targets = order_family_fn(class_labels_cpu).to(DEVICE, non_blocking=True)
                 family_targets = None
             labels_list = [order_targets, family_targets, class_labels]
             images = torch.cat(images, dim=0).to(DEVICE, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            with torch.cuda.amp.autocast(enabled=use_amp):
-                # Forward backbone once (prefix + grad_from_block tail) to share CLS for SW-GCD
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                # Forward backbone once (BlockChunk-safe prefix + tail) to share CLS with SW-GCD
                 if use_srd:
-                    prefix = forward_frozen_prefix(model.backbone, images, args.grad_from_block)
-                    h = prefix
-                    for blk in model.backbone.blocks[args.grad_from_block:]:
-                        h = blk(h)
+                    with torch.no_grad():
+                        prefix = forward_frozen_prefix(model.backbone, images, args.grad_from_block)
+                    h = forward_blocks_from(prefix, model.backbone, start=args.grad_from_block)
                     h = model.backbone.norm(h)
-                    raw_cls, _ = split_cls_patches(h, model.backbone.blocks[args.grad_from_block])
+                    raw_cls, _ = split_cls_patches(h, model.backbone)
                 else:
                     raw_cls = model.backbone(images)
 
@@ -694,21 +760,31 @@ def main() -> None:
                     sp_proj, sp_out = model.projector_fine(f2)
                     outputs = ((o_proj, o_out), (None, None), (sp_proj, sp_out))
 
-                sim_cos = _hierarchical_similarity(outputs[0][0], outputs[1][0], outputs[2][0], method="cos")
-                sim_euc = _hierarchical_similarity(outputs[0][0], outputs[1][0], outputs[2][0], method="euc")
+                # Cast head outputs to float32 for numerically safe cdist / KL / SupCon under FP16
+                sim_cos = _hierarchical_similarity(
+                    outputs[0][0], outputs[1][0], outputs[2][0],
+                    alpha=args.sim_alpha, beta=args.sim_beta, gamma=args.sim_gamma, method="cos",
+                )
+                sim_euc = _hierarchical_similarity(
+                    outputs[0][0], outputs[1][0], outputs[2][0],
+                    alpha=args.sim_alpha, beta=args.sim_beta, gamma=args.sim_gamma, method="euc",
+                )
 
-                lam_dis = min(1.0, max(0.0, epoch / max(args.epochs - 1, 1)))
-                total_cluster_loss = 0.0
-                total_con_loss = 0.0
+                h_start = int(args.hyper_start_epoch)
+                h_end = int(args.hyper_end_epoch) if args.hyper_end_epoch is not None else int(args.epochs)
+                denom = max((h_end - 1) - (h_start - 1), 1)
+                lam_dis = min(1.0, max(0.0, (epoch - (h_start - 1)) / denom))
+                total_cluster_loss = raw_cls.new_tensor(0.0, dtype=torch.float32)
+                total_con_loss = raw_cls.new_tensor(0.0, dtype=torch.float32)
 
                 for level in range(3):
                     if not is_three_level and level == 1:
                         continue
                     targets = labels_list[level]
-                    s_proj, s_out = outputs[level]
+                    s_proj = outputs[level][0].float()
+                    s_out = outputs[level][1].float()
                     t_out = s_out.detach()
 
-                    # Clamp target IDs safely inside [0, out_dim-1]
                     max_c = s_out.size(1) - 1
                     t_lab = targets[mask_lab].clamp(0, max_c)
                     if mask_lab.any():
@@ -739,11 +815,11 @@ def main() -> None:
                     total_cluster_loss = total_cluster_loss + (1.0 - args.sup_weight) * cluster_loss + args.sup_weight * cls_loss
                     total_con_loss = total_con_loss + (1.0 - args.sup_weight) * con_loss + args.sup_weight * sc_loss
 
-                # SEAL hierarchical KL consistency
-                p_order = F.softmax(outputs[0][1] / args.kl_temp, dim=-1).clamp_min(1e-8)
-                p_species = F.softmax(outputs[2][1] / args.kl_temp, dim=-1).clamp_min(1e-8)
+                # SEAL hierarchical KL consistency (float32 for stability)
+                p_order = F.softmax(outputs[0][1].float() / args.kl_temp, dim=-1).clamp_min(1e-8)
+                p_species = F.softmax(outputs[2][1].float() / args.kl_temp, dim=-1).clamp_min(1e-8)
                 if is_three_level:
-                    p_family = F.softmax(outputs[1][1] / args.kl_temp, dim=-1).clamp_min(1e-8)
+                    p_family = F.softmax(outputs[1][1].float() / args.kl_temp, dim=-1).clamp_min(1e-8)
                     inf_fam = (p_species @ M_sf).clamp_min(1e-8)
                     inf_ord = (p_family @ M_fo).clamp_min(1e-8)
                     kl_loss = (
@@ -760,8 +836,8 @@ def main() -> None:
                 srd_val = 0.0
                 if use_srd and sowf_buf is not None:
                     with torch.no_grad():
-                        z_ref = _forward_cloned_cls(prefix, ref_blocks, ref_norm)
-                        z_ep0 = _forward_cloned_cls(prefix, ep0_blocks, ep0_norm) if args.anchor_alpha > 0.0 else None
+                        z_ref = forward_cloned_cls(prefix, ref_blocks, ref_norm, model.backbone)
+                        z_ep0 = forward_cloned_cls(prefix, ep0_blocks, ep0_norm, model.backbone) if args.anchor_alpha > 0.0 else None
                     l_srd = spectral_relational_distill_loss(
                         raw_cls, z_ref, sowf_buf, z_ep0=z_ep0,
                         n_views=2, tau_student=args.srd_tau_s, tau_teacher=eff_tau_t,
@@ -780,28 +856,31 @@ def main() -> None:
 
         scheduler.step()
 
-        # Update hierarchy transfer matrices M on D_U (every epoch, exact SEAL logic)
-        if ep1 in eval_milestones or (ep1 % 10 == 0):
-            model.eval()
-            all_sp, all_or, all_fam = [], [], []
-            with torch.no_grad(), torch.cuda.amp.autocast(enabled=use_amp):
-                for b in du_eval_loader:
-                    x = b[0].to(DEVICE, non_blocking=True)
-                    o_t = model(x)
-                    all_or.append(o_t[0][1].float())
-                    if is_three_level:
-                        all_fam.append(o_t[1][1].float())
-                    all_sp.append(o_t[2][1].float())
-            m_mom = 0.0 if epoch < args.warmup_epoch_matrix else args.M_momentum
-            M_sf, M_fo = _update_hierarchy_matrices(
-                torch.cat(all_sp), torch.cat(all_or),
-                torch.cat(all_fam) if is_three_level else None,
-                M_sf, M_fo, train_classes_list, known_families,
-                C, num_families, is_three_level, m_mom, args.update_thd,
-            )
+        # Update hierarchy transfer matrices M on D_U every epoch (exact original SEAL behavior)
+        model.eval()
+        all_sp, all_or, all_fam = [], [], []
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+            for b in du_eval_loader:
+                x = b[0].to(DEVICE, non_blocking=True)
+                o_t = model(x)
+                all_or.append(o_t[0][1].float())
+                if is_three_level:
+                    all_fam.append(o_t[1][1].float())
+                all_sp.append(o_t[2][1].float())
+        m_mom = 0.0 if epoch < args.warmup_epoch_matrix else args.M_momentum
+        M_sf, M_fo = _update_hierarchy_matrices(
+            torch.cat(all_sp), torch.cat(all_or),
+            torch.cat(all_fam) if is_three_level else None,
+            M_sf, M_fo, train_classes_list, known_families,
+            C, num_families, is_three_level, m_mom, args.update_thd,
+        )
 
         if ep1 in eval_milestones:
-            xl, _, yl = extract_seal_features_and_logits(model, cov_loader, use_amp=use_amp)
+            xl, _, yl = extract_seal_features_and_logits(model, lab_eval_loader, use_amp=use_amp)
+            if val_len > 0:
+                xl_cov, _, yl_cov = extract_seal_features_and_logits(model, cov_loader, use_amp=use_amp)
+            else:
+                xl_cov, yl_cov = xl, yl
             xu, lu, yu = extract_seal_features_and_logits(model, du_eval_loader, use_amp=use_amp)
             xt, lt, yt = extract_seal_features_and_logits(model, test_eval_loader, use_amp=use_amp)
             ev = eval_locked_3seed(
@@ -810,7 +889,7 @@ def main() -> None:
                 logits_du=lu, logits_test=lt,
                 seeds=(0, 1, 2),
                 include_hyb50=True,
-                xl_cov=xl, yl_cov=yl,
+                xl_cov=xl_cov, yl_cov=yl_cov,
             )
             elapsed = (time.time() - t_start) / 60.0
             row = {

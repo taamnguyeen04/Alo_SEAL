@@ -116,6 +116,8 @@ def get_class_splits(args):
     else:
         use_ssb_splits = False
 
+    imb_ratio = getattr(args, 'imb_ratio', None)
+
     if args.dataset_name == 'cifar10':
         args.image_size = 32
         args.train_classes = range(5)
@@ -146,12 +148,23 @@ def get_class_splits(args):
 
     elif args.dataset_name == 'rp2k':
         args.image_size = 224
-        args.train_classes = range(1000)
-        args.unlabeled_classes = range(1000, 2000)
+        if imb_ratio is not None:
+            raise ValueError('RP2k is naturally imbalanced; run with --imb_ratio None.')
+        try:
+            from data.rp2k import get_rp2k_default_splits
+            args.train_classes, args.unlabeled_classes = get_rp2k_default_splits()
+        except (ImportError, FileNotFoundError, ValueError) as e:
+            print(f'[rp2k] WARN: could not read dynamic split ({type(e).__name__}: {e}); fallback 1116/2233.')
+            args.train_classes = range(1116)
+            args.unlabeled_classes = range(1116, 2233)
 
     elif 'scars' in args.dataset_name:
         args.image_size = 224
-        if use_ssb_splits:
+        if args.dataset_name == 'scars' and imb_ratio is not None:
+            # LT split carries its own known/novel assignment; takes precedence over SSB.
+            from data.stanford_cars import get_scars_imb_class_splits
+            args.train_classes, args.unlabeled_classes = get_scars_imb_class_splits(imb_ratio)
+        elif use_ssb_splits:
             split_path = os.path.join(osr_split_dir, 'scars_osr_splits.pkl')
             with open(split_path, 'rb') as handle:
                 class_info = pickle.load(handle)
@@ -170,7 +183,10 @@ def get_class_splits(args):
 
     elif 'aircraft' in args.dataset_name:
         args.image_size = 224
-        if use_ssb_splits:
+        if args.dataset_name == 'aircraft' and imb_ratio is not None:
+            from data.fgvc_aircraft import get_aircraft_imb_class_splits
+            args.train_classes, args.unlabeled_classes = get_aircraft_imb_class_splits(imb_ratio)
+        elif use_ssb_splits:
             split_path = os.path.join(osr_split_dir, 'aircraft_osr_splits.pkl')
             with open(split_path, 'rb') as handle:
                 class_info = pickle.load(handle)
@@ -194,7 +210,10 @@ def get_class_splits(args):
 
     elif 'cub' in args.dataset_name:
         args.image_size = 224
-        if use_ssb_splits:
+        if args.dataset_name == 'cub' and imb_ratio is not None:
+            from data.cub import get_cub_imb_class_splits
+            args.train_classes, args.unlabeled_classes = get_cub_imb_class_splits(imb_ratio)
+        elif use_ssb_splits:
             split_path = os.path.join(osr_split_dir, 'cub_osr_splits.pkl')
             with open(split_path, 'rb') as handle:
                 class_info = pickle.load(handle)
